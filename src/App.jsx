@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { db } from './firebase'
 import { getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordResetEmail } from 'firebase/auth'
-import { collection, addDoc, getDocs, orderBy, query, updateDoc, deleteDoc, doc } from 'firebase/firestore'
+import { collection, addDoc, getDocs, orderBy, query, updateDoc, deleteDoc, doc, setDoc } from 'firebase/firestore'
 import { MapContainer, TileLayer, Marker, Popup } from 'react-leaflet'
 import 'leaflet/dist/leaflet.css'
 
@@ -83,6 +83,10 @@ async function getCoordinates(address, location) {
     } catch (e) { console.error('Geocoding error:', e) }
   }
   return { lat: -0.6831, lng: 37.0 }
+}
+
+async function deleteContact(listingId) {
+  try { await deleteDoc(doc(db, 'contacts', listingId)) } catch (e) { /* no contact doc (old listing) — ignore */ }
 }
 
 // ── Skeleton Loader ───────────────────────────────────────────────────────────
@@ -270,7 +274,7 @@ function PaymentModal({ listing, onClose }) {
                   {loading ? '⏳ Sending prompt...' : `Pay KES ${fee.toLocaleString()} via M-Pesa 📱`}
                 </button>
                 <p className="text-center text-gray-400 text-xs mt-3">🔒 Secured by IntaSend · Prompt sent to your phone</p>
-                <p className="text-center text-xs mt-2">
+               <p className="text-center text-xs mt-2">
                   <button onClick={() => setShowTerms(true)} className="text-green-600 underline">View Terms & Conditions</button>
                 </p>
               </div>
@@ -394,6 +398,7 @@ function LandlordPaymentModal({ listingType, formData, onSuccess, onClose }) {
                 {loading ? '⏳ Sending prompt...' : `Pay KES ${fee.toLocaleString()} via M-Pesa 📱`}
               </button>
               <p className="text-center text-gray-400 text-xs mt-3">🔒 Secured by IntaSend</p>
+              {import.meta.env.DEV && <button onClick={onSuccess} className="w-full mt-3 bg-gray-200 text-gray-600 py-3 rounded-2xl text-sm">🧪 Skip payment (local testing only)</button>}
             </div>
           )}
           {step === 2 && (
@@ -516,7 +521,7 @@ function ListingCard({ listing }) {
 }
 
 // ── Admin Panel ───────────────────────────────────────────────────────────────
-function AdminPanel({ user, allListings, onUpdate }) {
+function AdminPanel({ user, allListings, contacts, onUpdate }) {
   if (!user || user.email !== ADMIN_EMAIL) {
     return (
       <div className="text-center py-20">
@@ -539,9 +544,11 @@ function AdminPanel({ user, allListings, onUpdate }) {
   const reject = async (listing) => {
     if (window.confirm('Reject and delete this listing?')) {
       await deleteDoc(doc(db, 'listings', listing.id))
+      await deleteContact(listing.id)
       onUpdate()
     }
   }
+  const phoneOf = (l) => contacts?.[l.id]?.phone || l.phone || 'No number on file'
 
   return (
     <div className="py-4">
@@ -578,7 +585,7 @@ function AdminPanel({ user, allListings, onUpdate }) {
               <h4 className="font-bold text-gray-900 mb-1">{listing.title}</h4>
               <p className="text-gray-400 text-sm mb-1">📍 {listing.location}{listing.address ? ' · ' + listing.address : ''}</p>
               <p className="text-gray-500 text-sm mb-1">👤 {listing.landlordEmail}</p>
-              <p className="text-gray-500 text-sm mb-1">📱 {listing.phone}</p>
+              <p className="text-gray-500 text-sm mb-1">📱 {phoneOf(listing)}</p>
               <p className="text-gray-700 font-bold text-sm mb-1">KES {Number(listing.price).toLocaleString()}{listing.type === 'airbnb' ? '/night' : '/month'}</p>
               {listing.description && <p className="text-gray-400 text-xs mb-3 leading-relaxed">{listing.description.substring(0, 150)}{listing.description.length > 150 ? '...' : ''}</p>}
               <div className="flex gap-2">
@@ -604,6 +611,7 @@ function AdminPanel({ user, allListings, onUpdate }) {
                   <h4 className="font-bold text-gray-900 text-sm">{listing.title}</h4>
                   <p className="text-gray-400 text-xs">📍 {listing.location} · {listing.landlordEmail}</p>
                   <p className="text-gray-400 text-xs">⏳ {daysLeft(listing.createdAt)} days left · KES {Number(listing.price).toLocaleString()}</p>
+                  <p className="text-gray-500 text-xs mt-1">📱 {phoneOf(listing)}</p>
                 </div>
                 <button onClick={() => reject(listing)} className="text-gray-300 text-sm ml-2 hover:text-red-400">🗑</button>
               </div>
@@ -651,6 +659,7 @@ function LandlordDashboard({ user, allListings, onUpdate }) {
     if (listing.landlordEmail !== user.email) { alert('Unauthorized action.'); return }
     if (window.confirm('Permanently delete this listing? This cannot be undone.')) {
       await deleteDoc(doc(db, 'listings', listing.id))
+      await deleteContact(listing.id)
       onUpdate()
     }
   }
@@ -940,6 +949,7 @@ export default function App() {
   const [form, setForm] = useState({ title: '', location: '', address: '', price: '', bedrooms: '1', phone: '', description: '', type: 'rental' })
   const [amenities, setAmenities] = useState([])
   const [listings, setListings] = useState([])
+  const [contacts, setContacts] = useState({})
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [submitted, setSubmitted] = useState(false)
@@ -970,7 +980,18 @@ export default function App() {
     setLoading(false)
   }
 
+  const fetchContacts = async () => {
+    if (user?.email !== ADMIN_EMAIL) { setContacts({}); return }
+    try {
+      const snap = await getDocs(collection(db, 'contacts'))
+      const map = {}
+      snap.docs.forEach(d => { map[d.id] = d.data() })
+      setContacts(map)
+    } catch (e) { console.error(e) }
+  }
+
   useEffect(() => { fetchListings() }, [])
+  useEffect(() => { fetchContacts() }, [user])
 
   const handleImageChange = (e) => {
     const files = Array.from(e.target.files).slice(0, 5)
@@ -1026,7 +1047,6 @@ export default function App() {
         address: sanitize(form.address),
         price: parseInt(form.price) || 0,
         bedrooms: parseInt(form.bedrooms) || 1,
-        phone: form.phone.replace(/\s+/g, ''),
         description: sanitize(form.description),
         type: form.type || 'rental',
         amenities: form.type === 'airbnb' ? amenities : [],
@@ -1038,6 +1058,12 @@ export default function App() {
         status: 'pending'
       }
       const docRef = await addDoc(collection(db, 'listings'), newListing)
+      try {
+        await setDoc(doc(db, 'contacts', docRef.id), { phone: form.phone.replace(/\s+/g, ''), landlordEmail: user?.email || '' })
+      } catch (err) {
+        await deleteDoc(doc(db, 'listings', docRef.id))
+        throw new Error('Could not save your contact number. Please try again.')
+      }
       setListings(prev => [{ id: docRef.id, ...newListing }, ...prev])
       setForm({ title: '', location: '', address: '', price: '', bedrooms: '1', phone: '', description: '', type: 'rental' })
       setAmenities([]); setImages([]); setPreviews([]); setUploadProgress('')
@@ -1117,7 +1143,7 @@ export default function App() {
 
       {page === 'home' && <HomePage listings={listings} setPage={setPage} setFilter={setFilter} onShowTerms={() => setShowTerms(true)} />}
       {page === 'auth' && <AuthPage onAuth={() => setPage('dashboard')} />}
-      {page === 'admin' && <div className="max-w-2xl mx-auto p-4"><AdminPanel user={user} allListings={listings} onUpdate={fetchListings} /></div>}
+      {page === 'admin' && <div className="max-w-2xl mx-auto p-4"><AdminPanel user={user} allListings={listings} contacts={contacts} onUpdate={() => { fetchListings(); fetchContacts() }} /></div>}
       {page === 'dashboard' && user && <div className="max-w-2xl mx-auto p-4"><LandlordDashboard user={user} allListings={listings} onUpdate={fetchListings} /></div>}
       {page === 'dashboard' && !user && <AuthPage onAuth={() => setPage('dashboard')} />}
 
