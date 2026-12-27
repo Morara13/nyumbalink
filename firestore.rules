@@ -1,0 +1,62 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function isAdmin() { return signedIn() && request.auth.token.email == 'kodikenya254@gmail.com'; }
+    // New listings store the owner's user ID. Older ones stored their email.
+    function owns(data) {
+      return signedIn() && (data.get('ownerId', '') == request.auth.uid
+        || data.get('landlordEmail', '') == request.auth.token.email);
+    }
+
+    match /listings/{listingId} {
+      // The public sees approved listings only. Owners also see their own, and admin sees all.
+      allow read: if resource.data.status == 'available'
+        || resource.data.status == 'taken'
+        || isAdmin()
+        || (signedIn() && resource.data.ownerId == request.auth.uid)
+        || (signedIn() && resource.data.landlordEmail == request.auth.token.email);
+
+      // Only the listed fields are accepted, so email, phone or address can't be made public by mistake.
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['title', 'location', 'price', 'bedrooms', 'description', 'type',
+             'amenities', 'images', 'lat', 'lng', 'createdAt', 'ownerId', 'status'])
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.type in ['rental', 'airbnb']
+        && request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 500
+        && request.resource.data.location is string && request.resource.data.location.size() > 0 && request.resource.data.location.size() <= 500
+        && request.resource.data.description is string && request.resource.data.description.size() <= 500
+        && request.resource.data.price is int && request.resource.data.price >= 100
+        && request.resource.data.bedrooms is int && request.resource.data.bedrooms >= 1
+        && request.resource.data.amenities is list && request.resource.data.amenities.size() <= 20
+        && request.resource.data.images is list && request.resource.data.images.size() <= 5
+        && request.resource.data.lat is number && request.resource.data.lng is number;
+
+      // An owner can switch an approved listing between available and taken.
+      // Only admin can move a listing out of pending.
+      allow update: if isAdmin()
+        || (owns(resource.data)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+            && resource.data.status in ['available', 'taken']
+            && request.resource.data.status in ['available', 'taken']);
+
+      allow delete: if isAdmin() || owns(resource.data);
+    }
+
+    // Private details: phone, email and street address. Only the owner and admin can read them.
+    match /contacts/{listingId} {
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['phone', 'landlordEmail', 'address', 'ownerId'])
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.landlordEmail == request.auth.token.email
+        && request.resource.data.phone is string && request.resource.data.phone.matches('0[17][0-9]{8}')
+        && request.resource.data.address is string && request.resource.data.address.size() <= 500
+        && get(/databases/$(database)/documents/listings/$(listingId)).data.ownerId == request.auth.uid;
+      allow read, delete: if isAdmin() || owns(resource.data);
+      allow update: if false;
+    }
+  }
+}

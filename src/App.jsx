@@ -1,13 +1,23 @@
 import { useState, useEffect, useRef } from 'react'
 import { db } from './firebase'
+import { CHARGES_ON, FEES } from './fees'
 import { getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordResetEmail } from 'firebase/auth'
-import { collection, addDoc, getDocs, orderBy, query, updateDoc, deleteDoc, doc, setDoc } from 'firebase/firestore'
+import { collection, addDoc, getDocs, query, where, serverTimestamp, updateDoc, deleteDoc, doc, setDoc } from 'firebase/firestore'
 import { MapContainer, TileLayer, Marker, Popup } from 'react-leaflet'
 import 'leaflet/dist/leaflet.css'
 
 const auth = getAuth()
 const MPESA_NUMBER = "0724380481"
 const LISTING_DAYS = 30
+
+// ── Settings you may want to change ───────────────────────────────────────────
+// Charges and prices are in fees.js.
+// Only turn this on when every review below is from a real user who agreed to be quoted.
+const SHOW_REVIEWS = false
+
+const listingFee = (type) => (type === 'airbnb' ? FEES.shortStayListing : FEES.rentalListing)
+const waLinkTo = (message) => `https://wa.me/254${MPESA_NUMBER.substring(1)}?text=${encodeURIComponent(message)}`
+
 const ADMIN_EMAIL = "kodikenya254@gmail.com"
 const MAX_FILE_SIZE_MB = 5
 const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/jpg']
@@ -25,15 +35,42 @@ function sanitize(str) {
   return String(str || '').replace(/[<>{}]/g, '').trim().substring(0, 500)
 }
 
-function daysLeft(createdAt) {
-  if (!createdAt) return 0
-  const created = createdAt.toDate ? createdAt.toDate() : new Date(createdAt)
+// The 30 days count from approval. Older listings have no approval date, so they use the date added.
+function daysLeft(listing) {
+  const start = listing?.approvedAt || listing?.createdAt
+  if (!start) return 0
+  const created = start.toDate ? start.toDate() : new Date(start)
   const diff = LISTING_DAYS - Math.floor((Date.now() - created.getTime()) / 86400000)
   return Math.max(0, diff)
 }
 
-function isExpired(createdAt) {
-  return daysLeft(createdAt) === 0
+function isExpired(listing) {
+  return daysLeft(listing) === 0
+}
+
+// When an address can't be found, this default point is saved. It is not the property's location.
+const UNKNOWN_LOCATION = { lat: -0.6831, lng: 37.0 }
+function hasLocation(l) {
+  return !!(l.lat && l.lng) && !(l.lat === UNKNOWN_LOCATION.lat && l.lng === UNKNOWN_LOCATION.lng)
+}
+
+// New listings store the owner's user ID. Older ones stored their email.
+function isOwner(listing, user) {
+  return !!user && (listing.ownerId === user.uid || listing.landlordEmail === user.email)
+}
+// The public map shows the area, not the exact house (3 decimals is about 100 metres).
+const roughly = (n) => Math.round(n * 1000) / 1000
+
+function localDate(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+function dayAfter(value) {
+  const [y, m, d] = value.split('-').map(Number)
+  return localDate(new Date(y, m - 1, d + 1))
+}
+function nightsBetween(from, to) {
+  if (!from || !to) return 0
+  return Math.round((Date.parse(to) - Date.parse(from)) / 86400000)
 }
 
 function validateImages(files) {
@@ -82,7 +119,7 @@ async function getCoordinates(address, location) {
       if (data.length > 0) return { lat: parseFloat(data[0].lat), lng: parseFloat(data[0].lon) }
     } catch (e) { console.error('Geocoding error:', e) }
   }
-  return { lat: -0.6831, lng: 37.0 }
+  return UNKNOWN_LOCATION
 }
 
 async function deleteContact(listingId) {
@@ -136,7 +173,7 @@ function TermsPage({ onClose }) {
           <button onClick={onClose} className="bg-gray-100 rounded-full w-9 h-9 flex items-center justify-center text-gray-500">✕</button>
           <div>
             <h1 className="text-xl font-black text-gray-900">Terms & Conditions</h1>
-            <p className="text-gray-400 text-xs">Last updated: June 2026</p>
+            <p className="text-gray-400 text-xs">Last updated: December 2026</p>
           </div>
         </div>
         <div className="space-y-6 text-gray-600 text-sm leading-relaxed">
@@ -144,9 +181,10 @@ function TermsPage({ onClose }) {
             <h2 className="font-bold text-gray-900 mb-2">1. About Kodi254</h2>
             <p>Kodi254 is a property listing platform that connects tenants with landlords across Kenya. We are not a real estate agent. We do not own, manage, or inspect any of the properties listed on our platform.</p>
           </div>
+          {CHARGES_ON ? (<>
           <div>
             <h2 className="font-bold text-gray-900 mb-2">2. For Tenants — Viewing Fee</h2>
-            <p className="mb-2">To receive a landlord's contact information, tenants pay a one-time viewing fee of <strong>KES 250</strong> via M-Pesa. This fee is:</p>
+            <p className="mb-2">To receive a landlord's contact information, tenants pay a one-time viewing fee of <strong>KES {FEES.viewing}</strong> via M-Pesa. This fee is:</p>
             <ul className="list-disc pl-5 space-y-1">
               <li><strong>Non-refundable</strong> once the landlord's contact has been sent to you</li>
               <li>Used to verify serious interest and cover our operational costs</li>
@@ -158,8 +196,8 @@ function TermsPage({ onClose }) {
             <h2 className="font-bold text-gray-900 mb-2">3. For Landlords — Listing Fee</h2>
             <p className="mb-2">To list a property, landlords pay a listing fee via M-Pesa:</p>
             <ul className="list-disc pl-5 space-y-1">
-              <li><strong>KES 300</strong> for long-stay rentals</li>
-              <li><strong>KES 500</strong> for short-stay / Airbnb-style listings</li>
+              <li><strong>KES {FEES.rentalListing}</strong> for long-stay rentals</li>
+              <li><strong>KES {FEES.shortStayListing}</strong> for short-stay / Airbnb-style listings</li>
             </ul>
             <p className="mt-2">Listings stay live for <strong>30 days</strong> from the date of approval. The listing fee is non-refundable once your listing has been approved and published.</p>
             <p className="mt-2">Kodi254 reserves the right to reject any listing that contains false information, inappropriate content, or does not meet our standards.</p>
@@ -168,9 +206,24 @@ function TermsPage({ onClose }) {
             <h2 className="font-bold text-gray-900 mb-2">4. Payment Verification</h2>
             <p>All payments are processed via M-Pesa through IntaSend. After paying, you are required to send your M-Pesa confirmation code to our WhatsApp number <strong>{MPESA_NUMBER}</strong> as proof of payment. We manually verify every payment before delivering services.</p>
           </div>
+          </>) : (<>
+          <div>
+            <h2 className="font-bold text-gray-900 mb-2">2. For Tenants and Guests</h2>
+            <p>Asking about a property on Kodi254 is currently free. Your request comes to us on WhatsApp and we connect you with the owner.</p>
+          </div>
+          <div>
+            <h2 className="font-bold text-gray-900 mb-2">3. For Landlords and Hosts</h2>
+            <p>Listing a property is currently free. We review each listing before it goes live, and it stays live for <strong>{LISTING_DAYS} days</strong> from approval.</p>
+            <p className="mt-2">Kodi254 reserves the right to reject any listing that contains false information, inappropriate content, or does not meet our standards.</p>
+          </div>
+          <div>
+            <h2 className="font-bold text-gray-900 mb-2">4. Future Charges</h2>
+            <p>We may introduce fees later. Any fee will be shown clearly before you pay, and will not apply to a listing already approved for its current {LISTING_DAYS} days.</p>
+          </div>
+          </>)}
           <div>
             <h2 className="font-bold text-gray-900 mb-2">5. Accuracy of Listings</h2>
-            <p>Landlords are solely responsible for the accuracy of their listings. Kodi254 does not verify property details, ownership, or availability. We strongly advise tenants to physically visit and inspect any property before making any payments to a landlord.</p>
+            <p>Landlords are solely responsible for the accuracy of their listings. Kodi254 does not verify property details, ownership, or availability. We strongly advise tenants to physically visit and inspect any property before making any payments to a landlord. For short stays, dates and payment are agreed with the host. A request sent through Kodi254 is not a confirmed booking.</p>
           </div>
           <div>
             <h2 className="font-bold text-gray-900 mb-2">6. Prohibited Content</h2>
@@ -181,7 +234,7 @@ function TermsPage({ onClose }) {
               <li>Misleading photos or descriptions</li>
               <li>Listings intended to defraud tenants</li>
             </ul>
-            <p className="mt-2">Violations will result in immediate removal of the listing without refund and may be reported to relevant authorities.</p>
+            <p className="mt-2">Violations will result in immediate removal of the listing{CHARGES_ON ? " without refund" : ""} and may be reported to relevant authorities.</p>
           </div>
           <div>
             <h2 className="font-bold text-gray-900 mb-2">7. Limitation of Liability</h2>
@@ -200,10 +253,64 @@ function TermsPage({ onClose }) {
   )
 }
 
+// ── Short Stay Enquiry ────────────────────────────────────────────────────────
+// Asks for dates and sends them on WhatsApp. No money is taken, because the host
+// must first confirm that the dates are free.
+function StayEnquiryModal({ listing, onClose }) {
+  const today = localDate(new Date())
+  const [checkIn, setCheckIn] = useState('')
+  const [checkOut, setCheckOut] = useState('')
+  const [guests, setGuests] = useState('1')
+  const nights = nightsBetween(checkIn, checkOut)
+  const ready = checkIn >= today && nights > 0
+  const total = nights * Number(listing.price)
+  const message = `Hi Kodi254, is *${listing.title}* in ${listing.location} available?\nCheck-in: ${checkIn}\nCheck-out: ${checkOut} (${nights} night${nights !== 1 ? 's' : ''})\nGuests: ${guests}`
+  const inputClass = "w-full border-2 border-gray-200 rounded-2xl px-3 py-3 focus:outline-none focus:border-orange-400 bg-white"
+
+  return (
+    <div className="fixed inset-0 bg-black/60 flex items-end sm:items-center justify-center z-50 p-4">
+      <div role="dialog" aria-modal="true" aria-label="Check availability" className="bg-white rounded-3xl shadow-2xl w-full max-w-md max-h-full overflow-y-auto p-6">
+        <div className="flex justify-between items-start mb-5">
+          <div>
+            <h3 className="text-xl font-bold text-gray-900">🏨 Check Availability</h3>
+            <p className="text-gray-500 text-sm mt-1">{listing.title} · {listing.location}</p>
+          </div>
+          <button onClick={onClose} aria-label="Close" className="bg-gray-100 rounded-full w-9 h-9 flex items-center justify-center text-gray-500 text-lg flex-shrink-0">✕</button>
+        </div>
+        <div className="grid grid-cols-2 gap-3 mb-4">
+          <label className="block text-gray-700 font-semibold text-sm">Check-in
+            <input type="date" className={inputClass + ' mt-2'} min={today} value={checkIn} onChange={e => { setCheckIn(e.target.value); if (checkOut && checkOut <= e.target.value) setCheckOut('') }} />
+          </label>
+          <label className="block text-gray-700 font-semibold text-sm">Check-out
+            <input type="date" className={inputClass + ' mt-2'} min={dayAfter(checkIn || today)} value={checkOut} onChange={e => setCheckOut(e.target.value)} />
+          </label>
+        </div>
+        <label className="block text-gray-700 font-semibold text-sm mb-4">Guests
+          <select className={inputClass + ' mt-2'} value={guests} onChange={e => setGuests(e.target.value)}>
+            {['1', '2', '3', '4', '5', '6', '7', '8+'].map(n => <option key={n}>{n}</option>)}
+          </select>
+        </label>
+        {ready && (
+          <div className="bg-orange-50 border border-orange-200 rounded-2xl p-4 mb-4">
+            <p className="text-gray-600 text-sm">{nights} night{nights !== 1 ? 's' : ''} × KES {Number(listing.price).toLocaleString()}</p>
+            <p className="text-2xl font-black text-orange-700">KES {total.toLocaleString()}</p>
+            <p className="text-gray-500 text-xs mt-1">Estimate. The host confirms the final price.</p>
+          </div>
+        )}
+        {ready ? (
+          <a href={waLinkTo(message)} target="_blank" rel="noreferrer" className="w-full bg-green-600 hover:bg-green-700 text-white py-4 rounded-2xl font-bold text-lg block text-center">📱 Ask on WhatsApp</a>
+        ) : (
+          <button disabled className="w-full bg-gray-200 text-gray-500 py-4 rounded-2xl font-bold text-lg">Choose your dates</button>
+        )}
+        <p className="text-center text-gray-500 text-xs mt-3">You don't pay now. Your stay is booked only after the host confirms.</p>
+      </div>
+    </div>
+  )
+}
+
 // ── Payment Modal ─────────────────────────────────────────────────────────────
 function PaymentModal({ listing, onClose }) {
-  const isAirbnb = listing.type === 'airbnb'
-  const fee = isAirbnb ? listing.price : 250
+  const fee = FEES.viewing
   const [step, setStep] = useState(1)
   const [phone, setPhone] = useState('')
   const [loading, setLoading] = useState(false)
@@ -225,7 +332,7 @@ function PaymentModal({ listing, onClose }) {
       const res = await fetch('/api/mpesa', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phone: phone.replace(/\s+/g, ''), amount: fee, reference: 'Kodi254 - ' + listing.title })
+        body: JSON.stringify({ phone: phone.replace(/\s+/g, ''), kind: 'viewing' })
       })
       const data = await res.json()
       if (data.success) { setStep(2); setLastSent(Date.now()) }
@@ -254,7 +361,7 @@ function PaymentModal({ listing, onClose }) {
           <div className="p-6">
             <div className="flex justify-between items-center mb-5">
               <div>
-                <h3 className="text-xl font-bold text-gray-900">{isAirbnb ? '🏨 Book Your Stay' : '🏠 Request Viewing'}</h3>
+                <h3 className="text-xl font-bold text-gray-900">🏠 Request Viewing</h3>
                 <p className="text-gray-500 text-sm mt-1">{listing.title} · {listing.location}</p>
               </div>
               <button onClick={onClose} className="bg-gray-100 rounded-full w-9 h-9 flex items-center justify-center text-gray-500 text-lg">✕</button>
@@ -264,7 +371,7 @@ function PaymentModal({ listing, onClose }) {
                 <div className="bg-green-50 border border-green-200 rounded-2xl p-4 mb-5">
                   <p className="text-gray-500 text-sm mb-1">Amount to pay</p>
                   <p className="text-3xl font-black text-green-700">KES {fee.toLocaleString()}</p>
-                  <p className="text-green-600 text-xs mt-1">{isAirbnb ? 'Full booking amount' : 'One-time viewing fee — non-refundable'}</p>
+                  <p className="text-green-600 text-xs mt-1">One-time viewing fee — non-refundable</p>
                 </div>
                 <label className="block text-gray-700 font-semibold mb-2 text-sm">Your M-Pesa Number</label>
                 <input className="w-full border-2 border-gray-200 rounded-2xl px-4 py-4 text-lg focus:outline-none focus:border-green-400 mb-1" placeholder="0712 345 678" value={phone} onChange={e => { setPhone(e.target.value); setError('') }} type="tel" maxLength={12} />
@@ -274,7 +381,7 @@ function PaymentModal({ listing, onClose }) {
                   {loading ? '⏳ Sending prompt...' : `Pay KES ${fee.toLocaleString()} via M-Pesa 📱`}
                 </button>
                 <p className="text-center text-gray-400 text-xs mt-3">🔒 Secured by IntaSend · Prompt sent to your phone</p>
-               <p className="text-center text-xs mt-2">
+                <p className="text-center text-xs mt-2">
                   <button onClick={() => setShowTerms(true)} className="text-green-600 underline">View Terms & Conditions</button>
                 </p>
               </div>
@@ -328,7 +435,7 @@ function PaymentModal({ listing, onClose }) {
 
 // ── Landlord Payment Modal ────────────────────────────────────────────────────
 function LandlordPaymentModal({ listingType, formData, onSuccess, onClose }) {
-  const fee = listingType === 'airbnb' ? 500 : 300
+  const fee = listingFee(listingType)
   const [step, setStep] = useState(1)
   const [phone, setPhone] = useState('')
   const [loading, setLoading] = useState(false)
@@ -348,7 +455,7 @@ function LandlordPaymentModal({ listingType, formData, onSuccess, onClose }) {
       const res = await fetch('/api/mpesa', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phone: phone.replace(/\s+/g, ''), amount: fee, reference: 'Kodi254 Listing Fee' })
+        body: JSON.stringify({ phone: phone.replace(/\s+/g, ''), kind: listingType === 'airbnb' ? 'shortStayListing' : 'rentalListing' })
       })
       const data = await res.json()
       if (data.success) { setStep(2); setLastSent(Date.now()) }
@@ -449,12 +556,15 @@ function ListingCard({ listing }) {
   const [expanded, setExpanded] = useState(false)
   const [imgIndex, setImgIndex] = useState(0)
   const isAirbnb = listing.type === 'airbnb'
-  const position = listing.lat && listing.lng ? [listing.lat, listing.lng] : [-0.6831, 37.0]
+  const mapReady = hasLocation(listing)
+  const position = [roughly(listing.lat), roughly(listing.lng)]
   const images = Array.isArray(listing.images) ? listing.images.filter(img => typeof img === 'string' && img.trim().length > 0) : []
 
   return (
     <div className="bg-white rounded-2xl shadow-sm mb-4 border border-gray-100 overflow-hidden">
-      {showPayment && <PaymentModal listing={listing} onClose={() => setShowPayment(false)} />}
+      {showPayment && (isAirbnb
+        ? <StayEnquiryModal listing={listing} onClose={() => setShowPayment(false)} />
+        : <PaymentModal listing={listing} onClose={() => setShowPayment(false)} />)}
       {images.length > 0 ? (
         <div className="relative w-full h-52 bg-gray-100">
           <img src={images[imgIndex]} alt={listing.title} className="w-full h-full object-cover" onError={e => e.target.style.display = 'none'} />
@@ -499,19 +609,21 @@ function ListingCard({ listing }) {
             {listing.description.length > 90 && <button onClick={() => setExpanded(!expanded)} className="text-green-600 font-medium ml-1">{expanded ? 'less' : 'more'}</button>}
           </p>
         )}
-        {listing.status !== 'taken' ? (
+        {listing.status !== 'taken' && !isAirbnb && !CHARGES_ON ? (
+          <a href={waLinkTo(`Hi Kodi254, I'd like to view *${listing.title}* in ${listing.location}. Is it still available?`)} target="_blank" rel="noreferrer" className="w-full bg-green-600 hover:bg-green-700 text-white py-3 rounded-xl font-bold text-sm block text-center">🔍 Request Viewing</a>
+        ) : listing.status !== 'taken' ? (
           <button onClick={() => setShowPayment(true)} className={isAirbnb ? "w-full bg-orange-500 hover:bg-orange-600 text-white py-3 rounded-xl font-bold text-sm" : "w-full bg-green-600 hover:bg-green-700 text-white py-3 rounded-xl font-bold text-sm"}>
-            {isAirbnb ? '🏨 Book Now' : '🔍 Request Viewing · KES 250'}
+            {isAirbnb ? '🏨 Check Availability' : `🔍 Request Viewing · KES ${FEES.viewing}`}
           </button>
         ) : (
           <div className="w-full bg-gray-100 text-gray-400 py-3 rounded-xl text-center text-sm">Not Available</div>
         )}
-        <button onClick={() => setExpanded(!expanded)} className="w-full mt-2 text-gray-300 text-xs py-1 hover:text-gray-400">{expanded ? '▲ collapse' : '▼ show map'}</button>
-        {expanded && (
+        {mapReady && <button onClick={() => setExpanded(!expanded)} className="w-full mt-2 text-gray-500 text-xs py-1 hover:text-gray-400">{expanded ? '▲ collapse' : '▼ show map'}</button>}
+        {expanded && mapReady && (
           <div style={{ height: '180px', borderRadius: '12px', overflow: 'hidden', marginTop: '8px' }}>
-            <MapContainer center={position} zoom={listing.lat ? 15 : 6} style={{ height: '100%', width: '100%' }} zoomControl={false}>
-              <TileLayer url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
-              <Marker position={position}><Popup><strong>{listing.title}</strong><br />📍 {listing.location}</Popup></Marker>
+            <MapContainer center={position} zoom={15} style={{ height: '100%', width: '100%' }} zoomControl={false}>
+              <TileLayer attribution='&copy; OpenStreetMap contributors' url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
+              <Marker position={position}><Popup><strong>{listing.title}</strong><br />📍 {listing.location} (approximate area)</Popup></Marker>
             </MapContainer>
           </div>
         )}
@@ -533,12 +645,12 @@ function AdminPanel({ user, allListings, contacts, onUpdate }) {
   }
 
   const pending = allListings.filter(l => l.status === 'pending')
-  const active = allListings.filter(l => l.status === 'available' && !isExpired(l.createdAt))
-  const expired = allListings.filter(l => l.status === 'available' && isExpired(l.createdAt))
+  const active = allListings.filter(l => l.status === 'available' && !isExpired(l))
+  const expired = allListings.filter(l => l.status === 'available' && isExpired(l))
   const taken = allListings.filter(l => l.status === 'taken')
 
   const approve = async (listing) => {
-    await updateDoc(doc(db, 'listings', listing.id), { status: 'available' })
+    await updateDoc(doc(db, 'listings', listing.id), { status: 'available', approvedAt: new Date() })
     onUpdate()
   }
   const reject = async (listing) => {
@@ -548,6 +660,8 @@ function AdminPanel({ user, allListings, contacts, onUpdate }) {
       onUpdate()
     }
   }
+  const emailOf = (l) => contacts?.[l.id]?.landlordEmail || l.landlordEmail || 'No email on file'
+  const addressOf = (l) => contacts?.[l.id]?.address || l.address || ''
   const phoneOf = (l) => contacts?.[l.id]?.phone || l.phone || 'No number on file'
 
   return (
@@ -583,8 +697,8 @@ function AdminPanel({ user, allListings, contacts, onUpdate }) {
                 <img src={listing.images[0]} alt="house" className="w-full h-32 object-cover rounded-xl mb-3" onError={e => e.target.style.display = 'none'} />
               )}
               <h4 className="font-bold text-gray-900 mb-1">{listing.title}</h4>
-              <p className="text-gray-400 text-sm mb-1">📍 {listing.location}{listing.address ? ' · ' + listing.address : ''}</p>
-              <p className="text-gray-500 text-sm mb-1">👤 {listing.landlordEmail}</p>
+              <p className="text-gray-400 text-sm mb-1">📍 {listing.location}{addressOf(listing) ? ' · ' + addressOf(listing) : ''}</p>
+              <p className="text-gray-500 text-sm mb-1">👤 {emailOf(listing)}</p>
               <p className="text-gray-500 text-sm mb-1">📱 {phoneOf(listing)}</p>
               <p className="text-gray-700 font-bold text-sm mb-1">KES {Number(listing.price).toLocaleString()}{listing.type === 'airbnb' ? '/night' : '/month'}</p>
               {listing.description && <p className="text-gray-400 text-xs mb-3 leading-relaxed">{listing.description.substring(0, 150)}{listing.description.length > 150 ? '...' : ''}</p>}
@@ -609,8 +723,8 @@ function AdminPanel({ user, allListings, contacts, onUpdate }) {
               <div className="flex justify-between items-start">
                 <div className="flex-1">
                   <h4 className="font-bold text-gray-900 text-sm">{listing.title}</h4>
-                  <p className="text-gray-400 text-xs">📍 {listing.location} · {listing.landlordEmail}</p>
-                  <p className="text-gray-400 text-xs">⏳ {daysLeft(listing.createdAt)} days left · KES {Number(listing.price).toLocaleString()}</p>
+                  <p className="text-gray-400 text-xs">📍 {listing.location} · {emailOf(listing)}</p>
+                  <p className="text-gray-400 text-xs">⏳ {daysLeft(listing)} days left · KES {Number(listing.price).toLocaleString()}</p>
                   <p className="text-gray-500 text-xs mt-1">📱 {phoneOf(listing)}</p>
                 </div>
                 <button onClick={() => reject(listing)} className="text-gray-300 text-sm ml-2 hover:text-red-400">🗑</button>
@@ -627,7 +741,7 @@ function AdminPanel({ user, allListings, contacts, onUpdate }) {
               <div className="flex justify-between items-start">
                 <div className="flex-1">
                   <h4 className="font-bold text-gray-700 text-sm">{listing.title}</h4>
-                  <p className="text-gray-400 text-xs">📍 {listing.location} · {listing.landlordEmail}</p>
+                  <p className="text-gray-400 text-xs">📍 {listing.location} · {emailOf(listing)}</p>
                   <p className="text-red-400 text-xs font-medium">Expired</p>
                 </div>
                 <button onClick={() => reject(listing)} className="text-gray-300 text-sm ml-2 hover:text-red-400">🗑</button>
@@ -642,11 +756,11 @@ function AdminPanel({ user, allListings, contacts, onUpdate }) {
 
 // ── Landlord Dashboard ────────────────────────────────────────────────────────
 function LandlordDashboard({ user, allListings, onUpdate }) {
-  const myListings = allListings.filter(l => l.landlordEmail === user.email)
+  const myListings = allListings.filter(l => isOwner(l, user))
   const waSupport = `https://wa.me/254${MPESA_NUMBER.substring(1)}?text=${encodeURIComponent(`Hi Kodi254 support, I need help with my listing. My email: ${user.email}`)}`
 
   const toggleStatus = async (listing) => {
-    if (listing.landlordEmail !== user.email) { alert('Unauthorized action.'); return }
+    if (!isOwner(listing, user)) { alert('Unauthorized action.'); return }
     const newStatus = listing.status === 'taken' ? 'available' : 'taken'
     if (newStatus === 'taken') {
       if (!window.confirm('Mark this listing as Taken? Tenants will no longer see it as available.')) return
@@ -656,7 +770,7 @@ function LandlordDashboard({ user, allListings, onUpdate }) {
   }
 
   const deleteListing = async (listing) => {
-    if (listing.landlordEmail !== user.email) { alert('Unauthorized action.'); return }
+    if (!isOwner(listing, user)) { alert('Unauthorized action.'); return }
     if (window.confirm('Permanently delete this listing? This cannot be undone.')) {
       await deleteDoc(doc(db, 'listings', listing.id))
       await deleteContact(listing.id)
@@ -679,7 +793,7 @@ function LandlordDashboard({ user, allListings, onUpdate }) {
       )}
       {myListings.map(listing => {
         const imgs = Array.isArray(listing.images) ? listing.images.filter(img => typeof img === 'string' && img.trim().length > 0) : []
-        const days = daysLeft(listing.createdAt)
+        const days = daysLeft(listing)
         const expired = days === 0
         const isPending = listing.status === 'pending'
         return (
@@ -702,7 +816,7 @@ function LandlordDashboard({ user, allListings, onUpdate }) {
               <p className="text-gray-700 font-bold text-sm mb-2">KES {Number(listing.price).toLocaleString()}{listing.type === 'airbnb' ? '/night' : '/month'}</p>
               {isPending && (
                 <div className="bg-yellow-50 border border-yellow-100 rounded-xl px-3 py-2 mb-3">
-                  <p className="text-yellow-700 text-xs font-medium">⏳ Awaiting payment verification — goes live within 30 min</p>
+                  <p className="text-yellow-700 text-xs font-medium">⏳ {CHARGES_ON ? 'Awaiting payment verification' : 'Awaiting review'} — goes live once approved</p>
                   <a href={waSupport} target="_blank" rel="noreferrer" className="text-green-600 text-xs font-medium mt-1 block">Need help? Chat with us on WhatsApp →</a>
                 </div>
               )}
@@ -799,7 +913,7 @@ function AuthPage({ onAuth }) {
 // ── Home Page ─────────────────────────────────────────────────────────────────
 function HomePage({ listings, setPage, setFilter, onShowTerms }) {
   const scrollTo = (id) => document.getElementById(id)?.scrollIntoView({ behavior: 'smooth' })
-  const activeListings = listings.filter(l => l.status === 'available' && !isExpired(l.createdAt))
+  const activeListings = listings.filter(l => l.status === 'available' && !isExpired(l))
   const reviews = [
     { name: "Mike", location: "Chuka", emoji: "😊", rating: 5, text: "Niliamua kutumia Kodi254 baada ya kushindwa kupata nyumba kwa wiki mbili. Siku moja tu, nilikuwa na mawasiliano ya mwenye nyumba mzuri Chuka town. Ilikuwa rahisi sana na bei ya kuona nyumba ilikuwa ya chini kabisa." },
     { name: "Masese", location: "Nairobi", emoji: "🙌", rating: 5, text: "Nilikuwa nikiangalia nyumba Nairobi kwa muda mrefu. Agents walikuwa wananiomba pesa nyingi bila kitu. Kodi254 ilinisaidia kupata nyumba bila agent fees. Highly recommended kwa kila mtu!" },
@@ -811,7 +925,7 @@ function HomePage({ listings, setPage, setFilter, onShowTerms }) {
     <div className="bg-gray-50">
       <div className="bg-white border-b border-gray-100 sticky top-16 z-30 overflow-x-auto">
         <div className="flex px-4 py-2 max-w-4xl mx-auto">
-          {[['hero','Home'],['how','How it Works'],['features','Features'],['contact','Contact'],['reviews','Reviews']].map(([id, label]) => (
+          {[['hero','Home'],['how','How it Works'],['features','Features'],['contact','Contact'],...(SHOW_REVIEWS ? [['reviews','Reviews']] : [])].map(([id, label]) => (
             <button key={id} onClick={() => scrollTo(id)} className="px-4 py-2 rounded-xl text-sm font-medium text-gray-500 hover:bg-green-50 hover:text-green-700 whitespace-nowrap transition-colors">{label}</button>
           ))}
         </div>
@@ -825,7 +939,7 @@ function HomePage({ listings, setPage, setFilter, onShowTerms }) {
           <button onClick={() => { setPage('search'); setFilter('airbnb') }} className="bg-orange-500 text-white px-7 py-3 rounded-2xl font-bold shadow-lg hover:bg-orange-600 transition-all">🏨 Short Stays</button>
         </div>
         <div className="grid grid-cols-3 gap-3 max-w-sm mx-auto">
-          <div className="bg-white rounded-2xl p-4 shadow-md"><p className="text-2xl font-black text-green-700">{activeListings.length}+</p><p className="text-gray-600 text-xs font-medium mt-1">Active Listings</p></div>
+          <div className="bg-white rounded-2xl p-4 shadow-md"><p className="text-2xl font-black text-green-700">{activeListings.length || 'New'}</p><p className="text-gray-600 text-xs font-medium mt-1">{activeListings.length ? 'Active Listings' : 'List yours first'}</p></div>
           <div className="bg-white rounded-2xl p-4 shadow-md"><p className="text-2xl font-black text-green-700">0%</p><p className="text-gray-600 text-xs font-medium mt-1">Agent Fees</p></div>
           <div className="bg-white rounded-2xl p-4 shadow-md"><p className="text-2xl font-black text-green-700">47</p><p className="text-gray-600 text-xs font-medium mt-1">Counties</p></div>
         </div>
@@ -836,9 +950,14 @@ function HomePage({ listings, setPage, setFilter, onShowTerms }) {
           <h2 className="text-2xl font-black text-center text-gray-900 mb-10">How Kodi254 Works</h2>
           <div className="space-y-7">
             {[
-              ['🔍', 'Search & Browse', 'Browse verified listings across Kenya. Filter by town, price and type.'],
-              ['📱', 'Pay via M-Pesa', 'Pay KES 250 via M-Pesa STK Push — a prompt comes straight to your phone.'],
-              ['📞', 'Get Landlord Contact', "We send you the landlord's WhatsApp number within 30 minutes. No middlemen."],
+              ['🔍', 'Search & Browse', 'Browse rentals and short stays. Search by town and choose the type you need.'],
+              ...(CHARGES_ON ? [
+                ['📱', 'Pay via M-Pesa', `Pay KES ${FEES.viewing} to view a rental — a prompt comes straight to your phone.`],
+                ['📞', 'Get Landlord Contact', "We send you the landlord's WhatsApp number within 30 minutes. No agents."],
+              ] : [
+                ['📱', 'Ask on WhatsApp', 'Request a viewing, or send your dates for a short stay.'],
+                ['📞', 'Meet the Owner', 'We connect you with the landlord or host. No agents.'],
+              ]),
             ].map(([icon, title, desc], i) => (
               <div key={i} className="flex gap-4 items-start">
                 <div className="bg-green-50 rounded-2xl w-14 h-14 flex items-center justify-center text-2xl flex-shrink-0 border border-green-100">{icon}</div>
@@ -860,11 +979,11 @@ function HomePage({ listings, setPage, setFilter, onShowTerms }) {
           <h2 className="text-2xl font-black text-center text-gray-900 mb-10">Built for Kenya 🇰🇪</h2>
           <div className="grid grid-cols-2 gap-3">
             {[
-              ['🔒', 'Verified Landlords', 'Every landlord pays to list. No fake listings.'],
+              ['🔒', 'Reviewed Listings', 'We review every listing before it goes live.'],
               ['💸', 'Zero Agent Fees', 'Talk directly to the owner. Save months of rent.'],
-              ['📲', 'M-Pesa STK Push', 'No manual transfers. Prompt comes to your phone.'],
+              CHARGES_ON ? ['📲', 'M-Pesa STK Push', 'No manual transfers. Prompt comes to your phone.'] : ['📲', 'WhatsApp First', 'Ask questions and get answers on WhatsApp.'],
               ['🏨', 'Short Stays Too', 'Weekend getaway? Find Airbnb-style stays.'],
-              ['🗺️', 'Accurate Map', 'See the exact property location on the map.'],
+              ['🗺️', 'Map View', 'See where a property is before you visit.'],
               ['⚡', 'Fast & Simple', 'Find a house in under 5 minutes.'],
             ].map(([icon, title, desc]) => (
               <div key={title} className="bg-white rounded-2xl p-4 border border-gray-100 shadow-sm">
@@ -906,7 +1025,7 @@ function HomePage({ listings, setPage, setFilter, onShowTerms }) {
           </div>
         </div>
       </div>
-      <div id="reviews" className="py-14 px-4 bg-gray-50 scroll-mt-32">
+      {SHOW_REVIEWS && <div id="reviews" className="py-14 px-4 bg-gray-50 scroll-mt-32">
         <div className="max-w-2xl mx-auto">
           <p className="text-green-600 font-semibold text-center text-sm mb-2">Real Stories</p>
           <h2 className="text-2xl font-black text-center text-gray-900 mb-3">What People Are Saying</h2>
@@ -926,10 +1045,10 @@ function HomePage({ listings, setPage, setFilter, onShowTerms }) {
             ))}
           </div>
         </div>
-      </div>
+      </div>}
       <div className="bg-gray-900 text-white py-10 px-4 text-center">
         <p className="text-2xl font-black mb-1">Kodi254</p>
-        <p className="text-gray-400 text-sm mb-1">Kenya's trusted property platform</p>
+        <p className="text-gray-400 text-sm mb-1">Kenya's property platform</p>
         <p className="text-gray-500 text-xs mb-4">kodikenya254@gmail.com · 0724 380 481</p>
         <button onClick={onShowTerms} className="text-gray-500 text-xs underline hover:text-gray-300 mb-6 block mx-auto">Terms & Conditions</button>
         <div className="border-t border-gray-800 pt-4 flex justify-center gap-6 text-gray-500 text-xs">
@@ -969,15 +1088,27 @@ export default function App() {
   const KNOWN_PAGES = ['home', 'search', 'list', 'dashboard', 'admin', 'auth']
 
   usePageTitle(page)
-  useEffect(() => { onAuthStateChanged(auth, (u) => { setUser(u); setAuthChecked(true) }) }, [])
+  useEffect(() => onAuthStateChanged(auth, (u) => { setUser(u); setAuthChecked(true) }), [])
 
+  const fetchRun = useRef(0)
+  // The database only allows reading approved listings, your own listings, or everything if you are admin.
   const fetchListings = async () => {
+    const run = ++fetchRun.current
+    const ref = collection(db, 'listings')
+    const queries = isAdmin ? [query(ref)] : [
+      query(ref, where('status', '==', 'available')),
+      query(ref, where('status', '==', 'taken')),
+      ...(user ? [query(ref, where('ownerId', '==', user.uid)), query(ref, where('landlordEmail', '==', user.email))] : []),
+    ]
     try {
-      const q = query(collection(db, 'listings'), orderBy('createdAt', 'desc'))
-      const snapshot = await getDocs(q)
-      setListings(snapshot.docs.map(d => ({ id: d.id, ...d.data() })))
+      const results = await Promise.all(queries.map(q => getDocs(q)))
+      if (run !== fetchRun.current) return // a newer request has started, e.g. after signing in or out
+      const byId = new Map()
+      results.forEach(snap => snap.docs.forEach(d => byId.set(d.id, { id: d.id, ...d.data() })))
+      const time = (l) => (l.createdAt?.toDate ? l.createdAt.toDate() : new Date(l.createdAt || 0)).getTime()
+      setListings([...byId.values()].sort((a, b) => time(b) - time(a)))
     } catch (e) { console.error(e) }
-    setLoading(false)
+    if (run === fetchRun.current) setLoading(false)
   }
 
   const fetchContacts = async () => {
@@ -990,7 +1121,7 @@ export default function App() {
     } catch (e) { console.error(e) }
   }
 
-  useEffect(() => { fetchListings() }, [])
+  useEffect(() => { if (authChecked) fetchListings() }, [authChecked, user])
   useEffect(() => { fetchContacts() }, [user])
 
   const handleImageChange = (e) => {
@@ -1005,13 +1136,12 @@ export default function App() {
 
   const filtered = listings.filter(l => {
     if (l.status === 'pending') return false
-    if (isExpired(l.createdAt)) return false
+    if (isExpired(l)) return false
     const q = normalizeSearch(search)
     if (q) {
       const inLocation = normalizeSearch(l.location).includes(q)
       const inTitle = normalizeSearch(l.title).includes(q)
-      const inAddress = normalizeSearch(l.address || '').includes(q)
-      if (!inLocation && !inTitle && !inAddress) return false
+      if (!inLocation && !inTitle) return false
     }
     const matchFilter = filter === 'all' || (filter === 'rental' && l.type !== 'airbnb') || (filter === 'airbnb' && l.type === 'airbnb')
     return matchFilter
@@ -1021,9 +1151,10 @@ export default function App() {
     if (!form.title || !form.location || !form.price || !form.phone) { alert('Please fill all required fields!'); return }
     if (!isValidKenyanPhone(form.phone)) { alert('Enter a valid Kenyan WhatsApp number e.g. 0712 345 678'); return }
     if (parseInt(form.price) < 100) { alert('Price must be at least KES 100'); return }
-    const myPendingCount = listings.filter(l => l.landlordEmail === user?.email && l.status === 'pending').length
+    const myPendingCount = listings.filter(l => isOwner(l, user) && l.status === 'pending').length
     if (myPendingCount >= 3) { alert('You have too many pending listings. Wait for approval before submitting more.'); return }
-    setShowLandlordPayment(true)
+    if (CHARGES_ON) setShowLandlordPayment(true)
+    else submitListing()
   }
 
   const submitListing = async () => {
@@ -1044,27 +1175,26 @@ export default function App() {
       const newListing = {
         title: sanitize(form.title),
         location: sanitize(form.location),
-        address: sanitize(form.address),
         price: parseInt(form.price) || 0,
         bedrooms: parseInt(form.bedrooms) || 1,
         description: sanitize(form.description),
         type: form.type || 'rental',
         amenities: form.type === 'airbnb' ? amenities : [],
         images: imageUrls,
-        lat: Number(coords?.lat) || -0.6831,
-        lng: Number(coords?.lng) || 37.0,
-        createdAt: new Date(),
-        landlordEmail: user?.email || '',
+        lat: coords === UNKNOWN_LOCATION ? coords.lat : roughly(coords.lat),
+        lng: coords === UNKNOWN_LOCATION ? coords.lng : roughly(coords.lng),
+        createdAt: serverTimestamp(),
+        ownerId: user.uid,
         status: 'pending'
       }
       const docRef = await addDoc(collection(db, 'listings'), newListing)
       try {
-        await setDoc(doc(db, 'contacts', docRef.id), { phone: form.phone.replace(/\s+/g, ''), landlordEmail: user?.email || '' })
+        await setDoc(doc(db, 'contacts', docRef.id), { phone: form.phone.replace(/\s+/g, ''), landlordEmail: user.email, address: sanitize(form.address), ownerId: user.uid })
       } catch (err) {
         await deleteDoc(doc(db, 'listings', docRef.id))
         throw new Error('Could not save your contact number. Please try again.')
       }
-      setListings(prev => [{ id: docRef.id, ...newListing }, ...prev])
+      setListings(prev => [{ id: docRef.id, ...newListing, createdAt: new Date() }, ...prev])
       setForm({ title: '', location: '', address: '', price: '', bedrooms: '1', phone: '', description: '', type: 'rental' })
       setAmenities([]); setImages([]); setPreviews([]); setUploadProgress('')
       setSubmitted(true)
@@ -1076,7 +1206,7 @@ export default function App() {
 
   const navigateTo = (target) => {
     if (target === 'admin' && !isAdmin) return
-    if ((target === 'dashboard' || target === 'list') && !user) { setPage('auth'); return }
+    if ((target === 'dashboard' || target === 'list') && !user) { setPage('auth'); setMobileMenuOpen(false); return }
     setPage(target)
     setMobileMenuOpen(false)
   }
@@ -1178,8 +1308,9 @@ export default function App() {
               {filtered.length === 0 && (
                 <div className="text-center py-16">
                   <div className="text-4xl mb-3">🔍</div>
-                  <p className="text-gray-700 font-medium">No properties found</p>
-                  <p className="text-gray-400 text-sm mt-1">Try a different town or area name</p>
+                  <p className="text-gray-700 font-medium">{search ? 'No properties found' : filter === 'airbnb' ? 'No short stays yet' : 'No properties yet'}</p>
+                  <p className="text-gray-500 text-sm mt-1">{search ? 'Try a different town or area name' : filter === 'airbnb' ? 'Do you run a BnB? Be the first to list it here.' : 'Do you have a property? Be the first to list it here.'}</p>
+                  {!search && <button onClick={() => { setForm(f => ({ ...f, type: filter === 'airbnb' ? 'airbnb' : 'rental' })); navigateTo('list') }} className="mt-5 bg-green-600 hover:bg-green-700 text-white px-6 py-3 rounded-2xl font-bold text-sm">{filter === 'airbnb' ? 'List your BnB' : 'List your property'}</button>}
                 </div>
               )}
             </div>
@@ -1191,8 +1322,8 @@ export default function App() {
       {page === 'list' && user && (
         <div className="max-w-2xl mx-auto p-4 pb-10">
           <h2 className="text-xl font-black text-gray-900 mb-1 mt-2">List Your Property</h2>
-          <p className="text-gray-400 text-sm mb-5">Fill in the details and pay a small fee to go live.</p>
-          {submitted && <div className="bg-green-50 border border-green-200 text-green-700 px-4 py-4 rounded-2xl mb-4 text-center font-medium">🎉 Submitted! Goes live after payment verification.</div>}
+          <p className="text-gray-400 text-sm mb-5">{CHARGES_ON ? 'Fill in the details and pay a small fee to go live.' : 'Fill in the details. We review it before it goes live.'}</p>
+          {submitted && <div className="bg-green-50 border border-green-200 text-green-700 px-4 py-4 rounded-2xl mb-4 text-center font-medium">🎉 Submitted! Goes live after {CHARGES_ON ? 'payment verification' : 'we review it'}.</div>}
           <div className="bg-white rounded-2xl border border-gray-100 shadow-sm p-5">
             <div className="flex gap-2 mb-5">
               <button onClick={() => setForm({ ...form, type: 'rental' })} className={form.type === 'rental' ? 'flex-1 py-3 rounded-2xl bg-green-600 text-white font-black text-sm' : 'flex-1 py-3 rounded-2xl bg-gray-100 text-gray-400 font-medium text-sm'}>🏠 Long Stay</button>
@@ -1200,13 +1331,13 @@ export default function App() {
             </div>
             <div className="bg-amber-50 border border-amber-100 rounded-2xl px-4 py-3 mb-5 flex items-center gap-2">
               <span>💡</span>
-              <p className="text-amber-700 text-sm"><strong>Listing fee:</strong> {form.type === 'airbnb' ? 'KES 500' : 'KES 300'} · M-Pesa · 30 days · Goes live after verification</p>
+              <p className="text-amber-700 text-sm">{CHARGES_ON ? <><strong>Listing fee:</strong> KES {listingFee(form.type)} · M-Pesa · {LISTING_DAYS} days · Goes live after verification</> : <><strong>Free to list</strong> · Live for {LISTING_DAYS} days after we approve it</>}</p>
             </div>
             {[
-              ['Property title', 'title', 'text', 'e.g. Spacious 2 Bedroom in Kisii Town'],
+              ['Property title', 'title', 'text', form.type === 'airbnb' ? 'e.g. Cozy 1 Bedroom BnB in Kisii Town' : 'e.g. Spacious 2 Bedroom in Kisii Town'],
               ['Town / Area', 'location', 'text', 'e.g. Kilimani, Nairobi'],
-              ['Street Address (for accurate map pin)', 'address', 'text', 'e.g. Lumumba Drive, House No. 12'],
-              [form.type === 'airbnb' ? 'Price per night (KES)' : 'Rent per month (KES)', 'price', 'number', 'e.g. 8000'],
+              ['Street address (kept private, used to place the map)', 'address', 'text', 'e.g. Lumumba Drive, House No. 12'],
+              [form.type === 'airbnb' ? 'Price per night (KES)' : 'Rent per month (KES)', 'price', 'number', form.type === 'airbnb' ? 'e.g. 2500' : 'e.g. 8000'],
               ['Your WhatsApp number', 'phone', 'tel', 'e.g. 0712 345 678'],
             ].map(([label, field, type, placeholder]) => (
               <div key={field} className="mb-4">
@@ -1226,7 +1357,7 @@ export default function App() {
             </div>
             <div className="mb-4">
               <label className="block text-gray-600 font-semibold text-sm mb-2">Description</label>
-              <textarea className="w-full border-2 border-gray-100 rounded-2xl px-4 py-3 focus:outline-none focus:border-green-300 bg-gray-50 h-24 resize-none text-sm" placeholder="Describe the property — size, condition, nearby facilities, water availability..." value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} />
+              <textarea className="w-full border-2 border-gray-100 rounded-2xl px-4 py-3 focus:outline-none focus:border-green-300 bg-gray-50 h-24 resize-none text-sm" maxLength={500} placeholder={form.type === 'airbnb' ? "Describe the stay — guests allowed, check-in time, what is included, house rules..." : "Describe the property — size, condition, nearby facilities, water availability..."} value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} />
             </div>
             {form.type === 'airbnb' && (
               <div className="mb-4">
@@ -1253,7 +1384,7 @@ export default function App() {
             </div>
             {uploadProgress && <p className="text-blue-600 text-sm mb-3 text-center">{uploadProgress}</p>}
             <button onClick={handleSubmit} disabled={submitting} className="w-full bg-green-600 hover:bg-green-700 text-white py-4 rounded-2xl font-black text-base disabled:opacity-50 transition-all active:scale-95">
-              {submitting ? '⏳ Please wait...' : `Continue to Payment · KES ${form.type === 'airbnb' ? '500' : '300'} →`}
+              {submitting ? '⏳ Please wait...' : CHARGES_ON ? `Continue to Payment · KES ${listingFee(form.type)} →` : 'Submit for Review →'}
             </button>
             <p className="text-center text-xs mt-3">
               By submitting, you agree to our <button onClick={() => setShowTerms(true)} className="text-green-600 underline">Terms & Conditions</button>
